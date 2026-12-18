@@ -57,19 +57,19 @@ function sourceVersion(v: Data | undefined, uid: string, wid: string, tid: strin
   if (dto.versionId !== vid) fail('assignment-source-unavailable');
   assignmentCopy(dto, uid, wid, tid); return dto;
 }
-function header(v: Data | undefined, client: string, wid: string, aid: string): Data {
+export function assignmentHeader(v: Data | undefined, client: string, wid: string, aid: string): Data {
   if (!v || bytes(v) > 4096) fail();
   const h = assignmentDocumentDto(v!);
   if (!exact(h, ['schemaVersion','workspaceId','clientId','assignmentId','snapshotId','sourceTemplateId','sourceVersionId','sourceVersionNumber','sourceContentHash',
-    'trainerId','snapshotHash','revision','lifecycleState','accessStatus','scheduledInstantMillis','accessExpiresAtMillis','timeZoneId']) ||
+    'trainerId','snapshotHash','revision','lifecycleState','accessStatus','scheduledInstantMillis','accessExpiresAtMillis','timeZoneId', ...(h.schedulePolicyVersion===2?['schedulePolicyVersion','preparedAtMillis','horizonRevision','planHash','plannedWorkoutIds']:[])]) ||
     h.schemaVersion !== 1 || h.workspaceId !== wid || h.clientId !== client || h.assignmentId !== aid || h.snapshotId !== 'content' ||
     h.revision !== 1 || h.lifecycleState !== 'ready' || h.accessStatus !== 'active' || h.timeZoneId !== 'UTC' || !exerciseId(h.sourceTemplateId) ||
     !Number.isInteger(h.sourceVersionNumber) || h.sourceVersionNumber < 1 || h.sourceVersionNumber > 2147483645 || h.sourceVersionId !== `v${String(h.sourceVersionNumber).padStart(10,'0')}` ||
     !/^[a-f0-9]{64}$/.test(h.snapshotHash) || !/^[a-f0-9]{64}$/.test(h.sourceContentHash) || !millis(h.scheduledInstantMillis) ||
-    !millis(h.accessExpiresAtMillis) || h.accessExpiresAtMillis - h.scheduledInstantMillis !== DAY_MS) fail();
+    !millis(h.accessExpiresAtMillis) || (h.schedulePolicyVersion===2 ? !millis(h.preparedAtMillis) || h.horizonRevision!==1 || !/^[a-f0-9]{64}$/.test(h.planHash) || !Array.isArray(h.plannedWorkoutIds) || h.plannedWorkoutIds.length<1 || h.plannedWorkoutIds.length>3 || h.plannedWorkoutIds.some((id:unknown)=>!exerciseId(id)) || new Set(h.plannedWorkoutIds).size!==h.plannedWorkoutIds.length || h.scheduledInstantMillis<=h.preparedAtMillis || h.accessExpiresAtMillis-DAY_MS<h.scheduledInstantMillis || h.accessExpiresAtMillis-h.preparedAtMillis>2*DAY_MS : h.accessExpiresAtMillis - h.scheduledInstantMillis !== DAY_MS)) fail();
   participantUid(h.trainerId, 'trainer'); return h;
 }
-async function admission(db: Firestore, uid: string, clock: () => number) {
+export async function assignmentAdmission(db: Firestore, uid: string, clock: () => number) {
   await db.runTransaction(async tx => {
     const ref = db.doc(`programAssignmentRequests/${stableHash(uid)}`), s = await tx.get(ref), minute = Math.floor(clock()/60000);
     if (s.exists && (!exact(s.data(), ['minute','count']) || !Number.isSafeInteger(s.get('minute')) || s.get('minute') < 0 || !Number.isSafeInteger(s.get('count')) || s.get('count') < 0 || s.get('count') > 120)) fail('rate-limited');
@@ -84,12 +84,12 @@ export async function programAssignmentOperation(db: Firestore, caller: string |
   const uid = participantUid(caller, 'uid'), user = await verifiedEmulatorIdentity(uid), d = raw as Data;
   if(d?.action==='client-assignment-time') {
     if(!exact(d,['action','workspaceId','clientUid','assignmentId']) || bytes({data:d})>32768 || d.clientUid!==uid || !exerciseId(d.assignmentId))fail('unauthorized');
-    const wid=participantUid(strictPathIdentifier(d.workspaceId,'workspace'),'workspace');await admission(db,uid,clock);const ownStarted=clock();
+    const wid=participantUid(strictPathIdentifier(d.workspaceId,'workspace'),'workspace');await assignmentAdmission(db,uid,clock);const ownStarted=clock();
     return db.runTransaction(async tx=>{
       const [a,w,m,h]=await tx.getAll(...[`users/${uid}`,`workspaces/${wid}`,`workspaces/${wid}/memberships/${uid}`,`users/${uid}/workspaces/${wid}/assignedPrograms/${d.assignmentId}`].map(p=>db.doc(p)));
       if([a,w,m].some(s=>bytes(s!.data()??null)>16384) || a!.get('schemaVersion')!==1 || a!.get('accountStatus')!=='active' || a!.get('emailNormalized')!==user.email!.toLowerCase() || !exerciseRevision(a!.get('lifecycleRevision')) ||
         w!.get('schemaVersion')!==1 || w!.get('status')!=='active' || m!.get('schemaVersion')!==1 || m!.get('workspaceId')!==wid || m!.get('userId')!==uid || m!.get('role')!=='client' || m!.get('status')!=='active')fail('unauthorized');
-      const value=header(h!.data(),uid,wid,d.assignmentId),now=clock();if(!millis(now) || now<ownStarted || now-ownStarted>=5000 || value.accessExpiresAtMillis<=now)fail('unauthorized');
+      const value=assignmentHeader(h!.data(),uid,wid,d.assignmentId),now=clock();if(!millis(now) || now<ownStarted || now-ownStarted>=5000 || value.accessExpiresAtMillis<=now)fail('unauthorized');
       return {workspaceId:wid,clientUid:uid,assignmentId:d.assignmentId,snapshotHash:value.snapshotHash,accessExpiresAtMillis:value.accessExpiresAtMillis,serverNowMillis:now};
     },{maxAttempts:3});
   }
@@ -110,7 +110,7 @@ export async function programAssignmentOperation(db: Firestore, caller: string |
   }
   if(d.action==='assignment-document' && (typeof d.relativePath!=='string' || d.relativePath.length>160))fail();
   const target = await verifiedEmulatorIdentity(client);
-  await admission(db,uid,clock);
+  await assignmentAdmission(db,uid,clock);
   const started = clock(), generatedAssignment = randomUUID(), generatedPlan = randomUUID();
   return db.runTransaction(async tx => {
     const deadline = () => { const now=clock(); if (!millis(now) || now < started || now-started >= 5000) fail(); }; deadline();
@@ -122,11 +122,11 @@ export async function programAssignmentOperation(db: Firestore, caller: string |
       let query = collection.where('trainerId','==',uid).where('accessStatus','==','active').where('accessExpiresAt','>',Timestamp.fromMillis(clock()))
         .orderBy('accessExpiresAt').orderBy(FieldPath.documentId()).limit(6);
       if (d.after !== null) query = query.startAfter(Timestamp.fromMillis(d.after.accessExpiresAtMillis),d.after.assignmentId);
-      const rows = (await tx.get(query)).docs.map(s => header(s.data(),client,wid,s.id));
+      const rows = (await tx.get(query)).docs.map(s => assignmentHeader(s.data(),client,wid,s.id));
       if (rows.some(h => h.trainerId !== uid || h.accessExpiresAtMillis <= clock())) fail();
       result = { workspaceId: wid, clientUid: client, items: rows.slice(0,5), after: rows.length > 5 ? { accessExpiresAtMillis: rows[4]!.accessExpiresAtMillis, assignmentId: rows[4]!.assignmentId } : null };
     } else if (['assignment-get','assignment-document'].includes(d.action)) {
-      const h = header((await tx.get(collection.doc(d.assignmentId))).data(),client,wid,d.assignmentId);
+      const h = assignmentHeader((await tx.get(collection.doc(d.assignmentId))).data(),client,wid,d.assignmentId);
       if (h.trainerId !== uid || h.accessExpiresAtMillis <= clock()) fail('unauthorized');
       const manifestPath = `${collection.path}/${d.assignmentId}/manifests/download`, manifest = (await tx.get(db.doc(manifestPath))).data();
       if (!manifest || bytes(manifest)>8192 || !Array.isArray(manifest.requiredPaths) || manifest.requiredPaths.length < 4 || manifest.requiredPaths.length > 15 ||
@@ -184,7 +184,7 @@ export async function programAssignmentOperation(db: Firestore, caller: string |
         const occupied=docs.size?await tx.getAll(collection.doc(a.assignmentId),db.doc(`workspaces/${wid}/assignedPrograms/${a.assignmentId}`)):[];
         if(occupied.some(s=>s.exists)) {
           if(!occupied[0]!.exists || !occupied[1]!.exists)fail('assignment-integrity-unavailable');
-          const h=header(occupied[0]!.data(),client,wid,a.assignmentId),index=occupied[1]!.data();
+          const h=assignmentHeader(occupied[0]!.data(),client,wid,a.assignmentId),index=occupied[1]!.data();
           if(h.trainerId!==uid || !exact(index,['schemaVersion','workspaceId','clientId','assignmentId','trainerId','status','revision']) ||
             bytes(index)>4096 || index.schemaVersion!==1 || index.workspaceId!==wid || index.clientId!==client || index.assignmentId!==a.assignmentId ||
             index.trainerId!==uid || index.status!=='active' || index.revision!==h.revision)fail('assignment-integrity-unavailable');

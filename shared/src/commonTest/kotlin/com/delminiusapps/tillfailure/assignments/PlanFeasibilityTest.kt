@@ -1,12 +1,14 @@
 package com.delminiusapps.tillfailure.assignments
+import com.delminiusapps.tillfailure.invitations.*
 import com.delminiusapps.tillfailure.persistence.AccountPersistenceEnvelope
+import com.delminiusapps.tillfailure.persistence.AccountPersistencePrototype
 import com.delminiusapps.tillfailure.persistence.PersistenceJson
 import com.delminiusapps.tillfailure.programs.DraftBudget
 import kotlinx.serialization.json.*
 import kotlin.test.*
 class PlanFeasibilityTest {
  private val vector="""{"action":"assign-program-plan","workspaceId":"w","idempotencyKey":"or1-b91f0176ec74475e8cf7406e25b7e9d3-assignment-vector","assignmentPlan":{"assignmentId":"00000000-0000-4000-8000-000000000003","clientUid":"B","templateId":"00000000-0000-4000-8000-000000000001","versionId":"v0000000001","versionNumber":1,"sourceContentHash":"b32edc3d3e84a4056d05d091c958b5a70705a5f5fad8981a9f0e575758ad557b","copyPolicyVersion":1,"snapshotHash":"8da61bd9833c4a36604381ebafc92f7cb17cc2427267110db43dbb9b76fceb87","authority":{"trainerLifecycleRevision":1,"trainerMembershipRevision":1,"clientLifecycleRevision":1,"clientMembershipRevision":1,"workspaceMembershipRevision":1,"clientOnboardingRevision":1},"preparedAtMillis":1800000000000,"accessExpiresAtMillis":1800086403000,"schedulePolicyVersion":2,"expectedHorizonRevision":0,"horizonRevision":1,"planHash":"22e034c871bf85ec157c149e72fc4d7a6afe1720443d5feec4de69bab9c6d60a","occurrences":[{"plannedWorkoutId":"00000000-0000-4000-8000-000000000200","workoutId":"00000000-0000-4000-8000-000000000100","scheduledInstantMillis":1800000001000},{"plannedWorkoutId":"00000000-0000-4000-8000-000000000201","workoutId":"00000000-0000-4000-8000-000000000101","scheduledInstantMillis":1800000002000},{"plannedWorkoutId":"00000000-0000-4000-8000-000000000202","workoutId":"00000000-0000-4000-8000-000000000102","scheduledInstantMillis":1800000003000}]}}"""
- @Test fun exactVectorAndUnsupportedProductReader() {
+ @Test fun exactVectorAndStrictOldReaderCompatibility() {
   val d=PlanFeasibility.parse("A",vector)
   assertEquals("10ecf1aaf8995c961a9fc23628d051cfde08cf3beb124d55c005433ded765a8e",PlanFeasibility.hash("A",d))
   assertEquals("22e034c871bf85ec157c149e72fc4d7a6afe1720443d5feec4de69bab9c6d60a",d.assignmentPlan.planHash)
@@ -15,7 +17,7 @@ class PlanFeasibilityTest {
   assertFalse(PlanFeasibility.valid("B",d))
   val base=AccountPersistenceEnvelope(uid="A")
   assertTrue(PlanFeasibility.admission(base,d));assertEquals(38,PlanFeasibility.states(base,d).size)
-  assertFails{PersistenceJson.format.decodeFromString(AccountPersistenceEnvelope.serializer(),PlanFeasibility.states(base,d).first().toString())}
+  assertEquals(d.assignmentPlan,PersistenceJson.format.decodeFromString(AccountPersistenceEnvelope.serializer(),PlanFeasibility.states(base,d).first().toString()).pendingInvitationCommands.single().assignmentPlan)
   assertFalse(PlanFeasibility.admission(base.copy(preferredWorkspaceId="x".repeat(36500)),d))
  }
  @Test fun exactTimeOrderAndImmutableDigest() {
@@ -23,6 +25,46 @@ class PlanFeasibilityTest {
   for(o in listOf(a.occurrences.reversed(),a.occurrences+a.occurrences.first(),a.occurrences.drop(1)))assertFalse(PlanFeasibility.valid("A",d.copy(assignmentPlan=a.copy(occurrences=o))))
   assertFalse(PlanFeasibility.valid("A",d.copy(assignmentPlan=a.copy(accessExpiresAtMillis=a.accessExpiresAtMillis+1))))
   assertFalse(PlanFeasibility.valid("A",d.copy(assignmentPlan=a.copy(preparedAtMillis=Long.MAX_VALUE))))
+ }
+ @Test fun typedLedgerBindsOriginalAndRetiresOnlyAfterDurableProof() {
+  val descriptor = PlanFeasibility.parse("A", vector)
+  val request = PlanProtocol.write(descriptor.workspaceId, descriptor.assignmentPlan, descriptor.idempotencyKey)
+  val command = assertNotNull(request.pending("A"))
+  val store = object : AccountPersistencePrototype {
+   var value = AccountPersistenceEnvelope(uid = "A")
+   override fun read(uid: String) = value.takeIf { uid == it.uid }
+   override fun write(envelope: AccountPersistenceEnvelope) {
+    value = PersistenceJson.format.decodeFromString(AccountPersistenceEnvelope.serializer(), DraftBudget.plaintext(envelope))
+   }
+   override fun delete(uid: String): Unit = error("Unexpected deletion")
+  }
+  assertEquals(PlanFeasibility.hash("A", descriptor), CommandResolution.hash(command))
+  assertEquals(PlanFeasibility.id("A", descriptor), CommandResolution.id(command))
+  val ledger = InvitationLedger(store)
+  assertTrue(ledger.assignmentAdmission("A", request))
+  assertTrue(ledger.prepare("A", request))
+  assertFalse(ledger.prepare("A", request.copy(idempotencyKey = resolutionCommandKey("different-plan"))))
+  assertFalse(ledger.prepare("B", CommandResolution.resolveRequest(command)))
+  val resolution = CommandResolution.resolveRequest(command)
+  assertTrue(ledger.prepare("A", resolution))
+  assertFalse(ledger.prepare("A", request))
+  val proof = PlanBudget.proofs(command).single { it.resolution?.outcome == "applied" }.resolution!!
+  ledger.beforeRetirementForTest = { error("Retirement interrupted") }
+  val outcome = InvitationOutcome(reply = InvitationReply(terminalOutcome = proof))
+  assertEquals("storage-unavailable", ledger.settle("A", resolution, outcome).error)
+  assertEquals(proof, store.value.pendingTerminalProof?.resolution)
+  assertEquals(command, store.value.pendingTerminalProof?.command)
+  assertTrue(store.value.pendingInvitationCommands.single().resolutionStarted)
+
+  val restarted = InvitationLedger(store)
+  assertNull(restarted.pending("A"))
+  val retired = assertNotNull(restarted.lastSettled("A"))
+  assertNull(retired.command)
+  assertNull(retired.resolution)
+  assertEquals(proof.requestHash, retired.marker?.requestHash)
+  assertEquals("applied", retired.marker?.outcome)
+  assertFalse(restarted.prepare("A", request))
+  assertFalse(DraftBudget.plaintext(store.value).contains(descriptor.assignmentPlan.assignmentId))
  }
  @Test fun completeClientGraphWithoutSourceAccess() {
   val d=PlanFeasibility.parse("A",vector)

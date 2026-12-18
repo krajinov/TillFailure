@@ -89,6 +89,7 @@ class AndroidFirebaseSpikeClient(
             var issuedEpoch = -1L
             val task = synchronized(callbackLock) {
                 if (terminated.get() || accountFrozen || invitationInFlight || auth.currentUser?.uid != uid || configuration.projectId != "demo-tillfailure-m3" ||
+                    (request.action=="assign-program-plan" && (!productMemoryCache || !PlanProtocol.ISSUANCE_ENABLED)) ||
                     !invitationLedger.prepare(uid, request) ||
                     request.action == "accept" && !memory.protectAcceptance(request.pending(uid)!!, request.token)) null
                 else {
@@ -123,7 +124,7 @@ class AndroidFirebaseSpikeClient(
                         val valid = synchronized(callbackLock) { !terminated.get() && auth.currentUser?.uid == uid && issuedEpoch == invitationAuthEpoch }
                         check(valid && identity.token != null)
                         val callable = when (request.action) {
-                            "assign-program-version" -> "programAssignmentsEmulator"
+                            "assign-program-version", "assign-program-plan" -> "programAssignmentsEmulator"
                             "publish-program-template" -> "programPublicationsEmulator"
                             "save-program-draft" -> "programDraftsEmulator"
                             "create-custom-exercise", "correct-custom-exercise" -> "customExercisesEmulator"
@@ -175,6 +176,7 @@ class AndroidFirebaseSpikeClient(
     }
     override val assignments: AssignmentRepository = object : AssignmentRepository {
         override val issuanceEnabled get()=AssignmentProtocol.ISSUANCE_ENABLED && productMemoryCache && configuration.projectId=="demo-tillfailure-m3" && configuration.host in setOf("10.0.2.2","127.0.0.1","localhost")
+        override val planIssuanceEnabled get()=PlanProtocol.ISSUANCE_ENABLED && issuanceEnabled
         override val commands get() = invitations
         override fun read(scope: ExerciseScope, request: AssignmentReadRequest, callback: (AssignmentReadResult) -> Unit): FirebaseCancellation {
             val cancelled = AtomicBoolean(false)

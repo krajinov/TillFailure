@@ -45,7 +45,15 @@ class AssignmentExpiryTest {
             calls+=Call(scope,request,callback);return FirebaseCancellation{cancellations++}
         }
         fun packet(call:Call,time:JsonElement?=JsonPrimitive(base))=buildJsonObject {
-            val r=call.request;put("workspaceId","w");put("clientUid","B")
+            val r=call.request
+            if(r.action=="assignment-packet") {
+                val f=fixture;val metadata=buildJsonObject{put("header",obj(f.header));put("inventory",obj(f.inventory));put("snapshot",f.docs.getValue("snapshots/content"));put("workouts",JsonArray(listOf(f.docs.getValue("snapshots/content/workouts/${f.w.id}"))));put("plans",JsonArray(listOf(f.docs.getValue("plannedWorkouts/$pid"))))}
+                val binding=buildJsonObject{put("workspaceId","w");put("clientUid","B");put("assignmentId",aid);put("schedulePolicyVersion",1);put("assignmentRevision",1);put("horizonRevision",1);put("sourceContentHash",f.header.sourceContentHash);put("snapshotHash",f.hash);put("planHash",JsonNull);put("metadataHash",commandDigest(canonical(metadata)))}
+                put("packetVersion",1);put("kind",r.kind);put("binding",binding);put("packetIndex",r.packetIndex);put("totalPackets",3);time?.let{put("serverNowMillis",it)}
+                when(r.kind){"metadata"->put("metadata",metadata);"items"->put("items",JsonArray(listOf(buildJsonObject{put("workoutId",f.w.id);put("itemId",f.i.id);put("document",f.docs.getValue("snapshots/content/workouts/${f.w.id}/exercises/${f.i.id}"))})));else->put("header",obj(f.header))}
+                return@buildJsonObject
+            }
+            put("workspaceId","w");put("clientUid","B")
             when(r.action) {
                 "assignment-list","client-assignment-list"->{put("items",JsonArray(listOf(obj(fixture.header))));put(if(r.action.startsWith("client-"))"afterId" else "after",JsonNull)}
                 "assignment-get"->{put("header",obj(fixture.header));put("inventory",obj(fixture.inventory));time?.let{put("serverNowMillis",it)}}
@@ -63,8 +71,13 @@ class AssignmentExpiryTest {
         val model=AssignmentViewModel(repository,null,wall,monotonic)
         fun open(owner:AssignmentScope=scope):Call {
             model.attach(owner);repository.reply(repository.calls.last());model.onEvent(AssignmentEvent.Open(aid))
-            while(true) {val call=repository.calls.last();if(call.request.action=="client-assignment-time" || call.request.action=="assignment-document" && call.request.relativePath=="")return call;repository.reply(call)}
+            repeat(30) {val call=repository.calls.last();if(call.request.action=="assignment-packet" && call.request.kind=="final" || call.request.action=="client-assignment-time" || call.request.action=="assignment-document" && call.request.relativePath=="")return call;repository.reply(call);assertNull(model.state.value.error,"Rejected ${call.request.action}/${call.request.kind}")}
+            error("Detail exceeded bounded calls")
         }
+    }
+    @Test fun independentMetadataIsAccepted() {
+        val r=Repository();val call=Call(scope.read(),AssignmentReadRequest("assignment-packet","w","B",assignmentId=aid,kind="metadata",packetIndex=0)){}
+        PlanPackets("B","w",aid).accept(buildJsonObject{put("result",r.packet(call))}.toString(),Duration.ZERO,Duration.ZERO)
     }
     @AfterTest fun cleanup(){Dispatchers.resetMain()}
     @Test fun wallClockAheadBehindAndChangesWhileOpenDoNotAffectLifetime()=runTest {
@@ -93,6 +106,22 @@ class AssignmentExpiryTest {
         v.nanosOffset=500000;v.repository.reply(final);runCurrent();assertNotNull(v.model.state.value.content)
         advanceTimeBy(9999);runCurrent();assertNull(v.model.state.value.content);v.model.clear()
     }
+    @Test fun nextTrainerPacketCanStartInTheSameFractionalMillisecond() = runTest {
+        Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+        val visit = Visit(testScheduler)
+        visit.model.attach(scope)
+        visit.repository.reply(visit.repository.calls.last())
+        visit.model.onEvent(AssignmentEvent.Open(aid))
+        for (kind in listOf("metadata", "items", "final")) {
+            val packet = visit.repository.calls.last()
+            assertEquals(kind, packet.request.kind)
+            visit.nanosOffset += 100_000
+            visit.repository.reply(packet)
+        }
+        assertNull(visit.model.state.value.error)
+        assertNotNull(visit.model.state.value.content)
+        visit.model.clear()
+    }
     @Test fun clientRetainsItsOwnBoundAndCopiedDocumentProtocol()=runTest {
         Dispatchers.setMain(StandardTestDispatcher(testScheduler));val v=Visit(testScheduler,50*AssignmentContract.DAY_MS)
         val time=v.open(AssignmentScope("B","w","B","client",1));assertEquals("client-assignment-time",time.request.action)
@@ -111,7 +140,7 @@ class AssignmentExpiryTest {
     @Test fun backgroundOrDisposalInvalidatesReadsAndFreshReentryRereadsEverything()=runTest {
         Dispatchers.setMain(StandardTestDispatcher(testScheduler));val v=Visit(testScheduler);val stale=v.open();v.model.clear()
         v.repository.reply(stale);assertNull(v.model.state.value.scope);assertNull(v.model.state.value.content)
-        val before=v.repository.calls.size;val fresh=v.open();assertTrue(v.repository.calls.size>before+4)
+        val before=v.repository.calls.size;val fresh=v.open();assertEquals(before+4,v.repository.calls.size);assertEquals(listOf("assignment-list","assignment-packet","assignment-packet","assignment-packet"),v.repository.calls.drop(before).map{it.request.action});assertEquals(listOf("metadata","items","final"),v.repository.calls.drop(before+1).map{it.request.kind})
         v.repository.reply(stale);assertNull(v.model.state.value.content);v.repository.reply(fresh);runCurrent();assertNotNull(v.model.state.value.content)
         v.model.clear();advanceTimeBy(20000);runCurrent();assertNull(v.model.state.value.scope);assertTrue(v.repository.cancellations>0)
     }

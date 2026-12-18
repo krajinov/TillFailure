@@ -64,7 +64,7 @@ export async function attestIndependentAssignmentFixture(db:Firestore,provenance
   const exported=JSON.stringify(first),exportSha256=createHash('sha256').update(exported).digest('hex');
   if(output) {await mkdir(output,{recursive:true});await writeFile(`${output}/before-protected.json`,exported);if(createHash('sha256').update(await readFile(`${output}/before-protected.json`)).digest('hex')!==exportSha256)throw new Error('export-checkpoint-mismatch');}
   const second=await collect();if(stableHash(first)!==stableHash(second))throw new Error('fixture-changed-during-attestation');
-  const paths=['src/assigned-program.ts','src/command-resolution.ts','src/assignment-coverage.ts','src/program-assignments.ts','../firestore.rules','../firestore.indexes.json'];
+  const paths=['src/assigned-program.ts','src/command-resolution.ts','src/assignment-coverage.ts','src/program-assignments.ts','src/program-plan-assignments.ts','src/assignment-plan-feasibility.ts','src/assignment-plan-packets-feasibility.ts','../firestore.rules','../firestore.indexes.json'];
   const fingerprint=createHash('sha256');for(const p of paths)fingerprint.update(await readFile(resolve(__dirname,'../..',p)));
   const coverage={schemaVersion:1,generation:RESOLUTION_GENERATION,provenanceId:provenance,barriers:ASSIGNMENT_BARRIERS,sourceFingerprint:fingerprint.digest('hex'),exportSha256,
     historyKind:'independent-empty-before-protected-command',lifecycleCount:0,legacyCount:0};

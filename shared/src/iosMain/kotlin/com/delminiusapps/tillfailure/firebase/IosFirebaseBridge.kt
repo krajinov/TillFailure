@@ -179,6 +179,7 @@ class IosProductIdentityClient(
     }
     override val assignments: AssignmentRepository = object : AssignmentRepository {
         override val issuanceEnabled get()=AssignmentProtocol.ISSUANCE_ENABLED && bridge.assignmentIssuanceEnabled()
+        override val planIssuanceEnabled get()=PlanProtocol.ISSUANCE_ENABLED && bridge.assignmentIssuanceEnabled()
         override val commands get() = invitations
         override fun read(scope: ExerciseScope, request: AssignmentReadRequest, callback: (AssignmentReadResult) -> Unit): FirebaseCancellation {
             if (!request.valid() || request.workspaceId != scope.workspaceId) {
