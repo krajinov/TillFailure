@@ -15,7 +15,8 @@ import kotlinx.serialization.json.*
  val accessExpiresAtMillis:Long,val schedulePolicyVersion:Int,val expectedHorizonRevision:Int,val horizonRevision:Int,val planHash:String,val occurrences:List<PlanOccurrence>)
 @Serializable data class PlanDescriptor(val action:String,val workspaceId:String,val idempotencyKey:String,val assignmentPlan:PlanCreate)
 @Serializable data class PlanDecision(val status:String,val workspaceId:String,val clientUid:String,val assignmentId:String,val assignmentRevision:Int,
- val horizonRevision:Int,val planHash:String?,val plannedWorkoutCount:Int,val snapshotHash:String?)
+ val horizonRevision:Int,val planHash:String?,val plannedWorkoutCount:Int,val snapshotHash:String?,
+ @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER) val replayed:Boolean?=null)
 object PlanFeasibility {
  const val KIND="program-assignment-plan-create"
  const val HASH_VERSION="program-assignment-plan-v1"

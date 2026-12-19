@@ -61,6 +61,7 @@ object CommandResolution {
         p.onboarding?.let { put("onboarding", InvitationJson.format.encodeToJsonElement(it)) }
         p.revocation?.let { put("revocation", InvitationJson.format.encodeToJsonElement(it)) }
         p.noteSave?.let { put("noteSave", InvitationJson.format.encodeToJsonElement(it)) }
+        p.assignmentPlan?.let { put("assignmentPlan", AssignmentContract.json.encodeToJsonElement(it)) }
         p.assignment?.let { put("assignment", AssignmentContract.json.encodeToJsonElement(it)) }
         p.publish?.let { put("publish", PublicationProtocol.json.encodeToJsonElement(it)) }
         p.draftSave?.let { put("draftSave", DraftSerialization.element(it)) }
@@ -69,8 +70,8 @@ object CommandResolution {
         if (p.action == "accept") put("acceptanceTokenDigest", p.acceptanceTokenDigest ?: error("binding-required"))
     }
     fun request(p: PendingInvitationCommand): String = buildJsonObject { put("protocolVersion",1); put("descriptor",descriptor(p)) }.toString()
-    fun kind(p: PendingInvitationCommand) = when(p.action) { "assign-program-version" -> AssignmentContract.KIND; "publish-program-template" -> "program-template-publish"; "save-program-draft" -> "program-draft-save"; "create-custom-exercise" -> "custom-exercise-create"; "correct-custom-exercise" -> "custom-exercise-correct"; "save-trainer-note" -> "trainer-note-save"; "revoke-client" -> "client-membership-revoke"; "complete-onboarding" -> "onboarding-complete"; "update-profile" -> "profile-update"; else -> "invitation-${p.action}" }
-    fun version(p: PendingInvitationCommand) = when(p.action) { "assign-program-version" -> AssignmentContract.HASH_VERSION; "publish-program-template" -> "program-publication-v1"; "save-program-draft" -> "program-draft-v1"; "create-custom-exercise", "correct-custom-exercise" -> "custom-exercise-v1"; "save-trainer-note" -> "trainer-note-v1"; "revoke-client" -> "client-revocation-v1"; "complete-onboarding" -> "onboarding-v1"; "update-profile" -> "profile-v1"; else -> "invitation-v1" }
+    fun kind(p: PendingInvitationCommand) = when(p.action) { "assign-program-plan" -> PlanFeasibility.KIND; "assign-program-version" -> AssignmentContract.KIND; "publish-program-template" -> "program-template-publish"; "save-program-draft" -> "program-draft-save"; "create-custom-exercise" -> "custom-exercise-create"; "correct-custom-exercise" -> "custom-exercise-correct"; "save-trainer-note" -> "trainer-note-save"; "revoke-client" -> "client-membership-revoke"; "complete-onboarding" -> "onboarding-complete"; "update-profile" -> "profile-update"; else -> "invitation-${p.action}" }
+    fun version(p: PendingInvitationCommand) = when(p.action) { "assign-program-plan" -> PlanFeasibility.HASH_VERSION; "assign-program-version" -> AssignmentContract.HASH_VERSION; "publish-program-template" -> "program-publication-v1"; "save-program-draft" -> "program-draft-v1"; "create-custom-exercise", "correct-custom-exercise" -> "custom-exercise-v1"; "save-trainer-note" -> "trainer-note-v1"; "revoke-client" -> "client-revocation-v1"; "complete-onboarding" -> "onboarding-v1"; "update-profile" -> "profile-v1"; else -> "invitation-v1" }
     fun id(p: PendingInvitationCommand) = commandDigest(canonical(buildJsonObject { put("callerUid",p.uid); put("idempotencyKey",p.idempotencyKey) }))
     fun hash(p: PendingInvitationCommand): String {
         val data = descriptor(p).toMutableMap(); data.remove("acceptanceTokenDigest"); data["callerUid"] = JsonPrimitive(p.uid)
@@ -84,7 +85,7 @@ object CommandResolution {
     fun valid(p: PendingInvitationCommand, r: CommandResolutionReply): Boolean = bound(p) && r.protocolVersion == 1 &&
         r.commandKind == kind(p) && r.commandId == id(p) && r.requestHashVersion == version(p) && r.requestHash == hash(p) &&
         r.outcome in setOf("applied","not-applied-conflict","not-applied-fenced") &&
-        (r.outcome != "not-applied-conflict" || p.action in setOf("assign-program-version", "publish-program-template", "save-program-draft", "update-profile", "revoke-client", "save-trainer-note", "create-custom-exercise", "correct-custom-exercise")) && r.decidedAtMillis in 0..(if(p.action=="assign-program-version")AssignmentContract.MAX_MILLIS else 8_640_000_000_000_000L)
+        (r.outcome != "not-applied-conflict" || p.action in setOf("assign-program-plan", "assign-program-version", "publish-program-template", "save-program-draft", "update-profile", "revoke-client", "save-trainer-note", "create-custom-exercise", "correct-custom-exercise")) && r.decidedAtMillis in 0..(if(p.action in setOf("assign-program-plan","assign-program-version"))AssignmentContract.MAX_MILLIS else 8_640_000_000_000_000L)
     fun parse(p: PendingInvitationCommand, json: String?): CommandResolutionReply? = runCatching {
         val value = InvitationJson.format.parseToJsonElement(json ?: "") as? JsonObject ?: error("outcome-invalid")
         require(value.keys == setOf("protocolVersion", "commandKind", "commandId", "requestHashVersion", "requestHash", "outcome", "decidedAtMillis"))
@@ -97,7 +98,7 @@ object CommandResolution {
         InvitationJson.format.decodeFromJsonElement<CommandResolutionReply>(value).also { require(valid(p,it)) }
     }.getOrNull()
     fun original(p: PendingInvitationCommand) = InvitationRequest(p.action, workspaceId=p.workspaceId, invitationId=p.invitationId,
-        email=p.email, expectedVersion=p.expectedVersion, idempotencyKey=p.idempotencyKey, onboarding=p.onboarding, profileUpdate=p.profileUpdate,revocation=p.revocation,noteSave=p.noteSave,exerciseWrite=p.exerciseWrite,draftSave=p.draftSave,publish=p.publish,assignment=p.assignment)
+        email=p.email, expectedVersion=p.expectedVersion, idempotencyKey=p.idempotencyKey, onboarding=p.onboarding, profileUpdate=p.profileUpdate,revocation=p.revocation,noteSave=p.noteSave,exerciseWrite=p.exerciseWrite,draftSave=p.draftSave,publish=p.publish,assignment=p.assignment,assignmentPlan=p.assignmentPlan)
 }
 
 @Serializable
@@ -111,7 +112,7 @@ data class CommandTerminalProof(val command: PendingInvitationCommand? = null, v
     fun compacted(): CommandTerminalProof {
         require(valid() && command != null && marker == null)
         val outcome = resolution?.outcome ?: when {
-            acknowledgment?.assignmentDecision?.status in AssignmentContract.statuses.drop(1) || acknowledgment?.publicationDecision?.status in setOf("publication-conflict","publication-draft-conflict","publication-source-conflict","publication-incomplete") || acknowledgment?.draftDecision?.status in setOf("draft-conflict","draft-source-conflict") || acknowledgment?.exerciseDecision?.status == "exercise-conflict" || acknowledgment?.noteDecision?.status == "note-conflict" || acknowledgment?.status == "profile-conflict" || acknowledgment?.revocationDecision?.status == "revocation-conflict" -> "not-applied-conflict"
+            acknowledgment?.planDecision?.status in PlanFeasibility.statuses.drop(1) || acknowledgment?.assignmentDecision?.status in AssignmentContract.statuses.drop(1) || acknowledgment?.publicationDecision?.status in setOf("publication-conflict","publication-draft-conflict","publication-source-conflict","publication-incomplete") || acknowledgment?.draftDecision?.status in setOf("draft-conflict","draft-source-conflict") || acknowledgment?.exerciseDecision?.status == "exercise-conflict" || acknowledgment?.noteDecision?.status == "note-conflict" || acknowledgment?.status == "profile-conflict" || acknowledgment?.revocationDecision?.status == "revocation-conflict" -> "not-applied-conflict"
             else -> "applied"
         }
         return CommandTerminalProof(source="compacted-v1", marker=SettledCommandMarker(uid=command.uid,
@@ -119,7 +120,7 @@ data class CommandTerminalProof(val command: PendingInvitationCommand? = null, v
             requestHashVersion=CommandResolution.version(command),requestHash=CommandResolution.hash(command),
             source=source,outcome=outcome,decidedAtMillis=resolution?.decidedAtMillis)).also { require(it.valid()) }
     }
-    fun retired(): CommandTerminalProof = if (command?.action == "assign-program-version" || command?.action == "publish-program-template" || command?.action == "save-program-draft" || command?.action == "save-trainer-note" || command?.action?.let(CustomExerciseProtocol::action)==true) compacted() else this
+    fun retired(): CommandTerminalProof = if (command?.action == "assign-program-plan" || command?.action == "assign-program-version" || command?.action == "publish-program-template" || command?.action == "save-program-draft" || command?.action == "save-trainer-note" || command?.action?.let(CustomExerciseProtocol::action)==true) compacted() else this
     fun valid(): Boolean = runCatching {
         if (source == "compacted-v1") return@runCatching command == null && resolution == null && acknowledgment == null && marker?.valid() == true
         require(marker == null)
@@ -127,8 +128,8 @@ data class CommandTerminalProof(val command: PendingInvitationCommand? = null, v
         require(validPendingCommand(command.uid,command))
         when(source) {
             "resolution-v1" -> acknowledgment == null && resolution?.let { CommandResolution.valid(command,it) } == true
-            "normal-v1" -> resolution == null && acknowledgment != null && (acknowledgment.assignmentDecision != null || acknowledgment.publicationDecision != null || acknowledgment.draftDecision != null || acknowledgment.replayed != null || acknowledgment.noteDecision != null || acknowledgment.exerciseDecision != null) && acknowledgment.deliveryToken == null &&
-                InvitationJson.validReply(CommandResolution.original(command), if(command.action=="assign-program-version" || command.action=="publish-program-template" || command.action=="save-program-draft" || command.action=="save-trainer-note" || CustomExerciseProtocol.action(command.action)) acknowledgment else acknowledgment.copy(replayed=true)) &&
+            "normal-v1" -> resolution == null && acknowledgment != null && (acknowledgment.planDecision != null || acknowledgment.assignmentDecision != null || acknowledgment.publicationDecision != null || acknowledgment.draftDecision != null || acknowledgment.replayed != null || acknowledgment.noteDecision != null || acknowledgment.exerciseDecision != null) && acknowledgment.deliveryToken == null &&
+                InvitationJson.validReply(CommandResolution.original(command), if(command.action=="assign-program-plan" || command.action=="assign-program-version" || command.action=="publish-program-template" || command.action=="save-program-draft" || command.action=="save-trainer-note" || CustomExerciseProtocol.action(command.action)) acknowledgment else acknowledgment.copy(replayed=true)) &&
                 (command.action != "create" || acknowledgment.invitationId == CommandResolution.id(command))
             else -> false
         }
@@ -150,6 +151,7 @@ data class SettledCommandMarker(
             "onboarding-complete" -> "onboarding-v1"
             "profile-update" -> "profile-v1"
             "client-membership-revoke" -> "client-revocation-v1"
+            PlanFeasibility.KIND -> PlanFeasibility.HASH_VERSION
             AssignmentContract.KIND -> AssignmentContract.HASH_VERSION
             "program-template-publish" -> "program-publication-v1"
             "program-draft-save" -> "program-draft-v1"
@@ -160,9 +162,9 @@ data class SettledCommandMarker(
         return schemaVersion == 1 && com.delminiusapps.tillfailure.persistence.RecoveryUidContract.isValid(uid) &&
             requestHashVersion == version && listOf(commandId,requestHash).all { Regex("[a-f0-9]{64}").matches(it) } &&
             outcome in setOf("applied","not-applied-conflict","not-applied-fenced") &&
-            (outcome != "not-applied-conflict" || commandKind in setOf(AssignmentContract.KIND,"program-template-publish","program-draft-save","profile-update","client-membership-revoke","trainer-note-save","custom-exercise-create","custom-exercise-correct")) &&
+            (outcome != "not-applied-conflict" || commandKind in setOf(PlanFeasibility.KIND,AssignmentContract.KIND,"program-template-publish","program-draft-save","profile-update","client-membership-revoke","trainer-note-save","custom-exercise-create","custom-exercise-correct")) &&
             when(source) {
-                "resolution-v1" -> decidedAtMillis != null && decidedAtMillis in 0..(if(commandKind==AssignmentContract.KIND)AssignmentContract.MAX_MILLIS else 8_640_000_000_000_000L)
+                "resolution-v1" -> decidedAtMillis != null && decidedAtMillis in 0..(if(commandKind in setOf(PlanFeasibility.KIND,AssignmentContract.KIND))AssignmentContract.MAX_MILLIS else 8_640_000_000_000_000L)
                 "normal-v1" -> decidedAtMillis == null && outcome != "not-applied-fenced"
                 else -> false
             }

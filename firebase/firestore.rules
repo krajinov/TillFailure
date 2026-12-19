@@ -146,9 +146,17 @@ service cloud.firestore {
       }
     }
 
+    function assignmentIdentity() {
+      return signedIn()
+        && request.auth.token.get('firebase', null) is map
+        && request.auth.token.firebase.get('sign_in_provider', null) is string
+        && request.auth.token.firebase.sign_in_provider.size() > 0
+        && request.auth.token.firebase.sign_in_provider != "anonymous";
+    }
+
     function assignmentReadable(uid, wid, aid) {
       let assignment = get(/databases/$(database)/documents/users/$(uid)/workspaces/$(wid)/assignedPrograms/$(aid));
-      return signedIn()
+      return assignmentIdentity()
         && request.auth.uid == uid
         && activeAccount(uid)
         && activeWorkspace(wid)
@@ -175,7 +183,7 @@ service cloud.firestore {
     match /users/{uid}/workspaces/{wid}/assignedPrograms/{aid} {
       // A single-document read knows the concrete `{aid}`, so it can prove the full identity tuple
       // from the document itself and stays strict.
-      allow get: if signedIn()
+      allow get: if assignmentIdentity()
         && request.auth.uid == uid
         && activeAccount(uid)
         && activeWorkspace(wid)
@@ -191,7 +199,7 @@ service cloud.firestore {
       // always creates headers whose `clientId`/`workspaceId`/`assignmentId` equal their path. The
       // readable header is safe lifecycle/provenance/scheduling metadata even when terminal; content
       // and every descendant still require the per-assignment gate below.
-      allow list: if signedIn()
+      allow list: if assignmentIdentity()
         && request.auth.uid == uid
         && activeAccount(uid)
         && activeWorkspace(wid)

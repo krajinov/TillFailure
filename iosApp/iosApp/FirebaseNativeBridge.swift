@@ -588,7 +588,7 @@ final class FirebaseNativeBridge: NSObject, NativeIdentityBridge {
         guard !terminated, !accountFrozen, auth.currentUser?.uid == uid, generation.projectID == "demo-tillfailure-m3",
               json.utf8.count <= 32768, let bytes = json.data(using: .utf8),
               let payload = try? JSONSerialization.jsonObject(with: bytes) as? [String: Any],
-              ["assignment-prepare", "assignment-preview-item", "assignment-list", "assignment-get", "assignment-document", "client-assignment-list", "client-assignment-document", "client-assignment-time"].contains(payload["action"] as? String ?? "") else {
+              ["assignment-plan-source", "assignment-plan-prepare", "assignment-plan-preview-item", "assignment-packet", "assignment-prepare", "assignment-preview-item", "assignment-list", "assignment-get", "assignment-document", "client-assignment-list", "client-assignment-document", "client-assignment-time"].contains(payload["action"] as? String ?? "") else {
             callback(NativeClientOutcome(json: nil, error: "unavailable")); return token
         }
         let issuedEpoch = invitationAuthEpoch, callbackEpoch = currentEpoch
@@ -876,10 +876,13 @@ final class FirebaseNativeBridge: NSObject, NativeIdentityBridge {
         #if !DEBUG
         // Retain recovery compatibility while refusing new emulator-only publication issuance.
         if let data = json.data(using: .utf8), let payload = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-           ["publish-program-template", "assign-program-version"].contains(payload["action"] as? String ?? "") {
+           ["publish-program-template", "assign-program-version", "assign-program-plan"].contains(payload["action"] as? String ?? "") {
             callback(NativeInvitationOutcome(json: nil, error: "unavailable", ambiguous: true)); return token
         }
         #endif
+        if let data=json.data(using:.utf8), let payload=try? JSONSerialization.jsonObject(with:data) as? [String:Any], payload["action"] as? String == "assign-program-plan", !PlanProtocol.shared.ISSUANCE_ENABLED {
+            callback(NativeInvitationOutcome(json:nil,error:"unavailable",ambiguous:true)); return token
+        }
         lock.lock()
         defer { lock.unlock() }
         guard !terminated, !accountFrozen, !invitationInFlight, auth.currentUser?.uid == uid, generation.projectID == "demo-tillfailure-m3",
@@ -905,7 +908,7 @@ final class FirebaseNativeBridge: NSObject, NativeIdentityBridge {
           let action = payload["action"] as? String ?? ""
           let publicationEndpoint: String?
           #if DEBUG
-          publicationEndpoint = action == "assign-program-version" ? "programAssignmentsEmulator" : action == "publish-program-template" ? "programPublicationsEmulator" : nil
+          publicationEndpoint = ["assign-program-version", "assign-program-plan"].contains(action) ? "programAssignmentsEmulator" : action == "publish-program-template" ? "programPublicationsEmulator" : nil
           #else
           publicationEndpoint = nil
           #endif
@@ -942,7 +945,7 @@ final class FirebaseNativeBridge: NSObject, NativeIdentityBridge {
             }
           }
           }
-          if ["assign-program-version", "publish-program-template", "save-program-draft", "create-custom-exercise", "correct-custom-exercise"].contains(action) {
+          if ["assign-program-plan", "assign-program-version", "publish-program-template", "save-program-draft", "create-custom-exercise", "correct-custom-exercise"].contains(action) {
             self.auth.currentUser!.getIDTokenForcingRefresh(true) { _, error in
               DispatchQueue.main.async {
                 self.lock.lock(); defer { self.lock.unlock() }

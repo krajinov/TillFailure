@@ -26,6 +26,18 @@ class PlanFixtureTest {
             val f=AssignmentContract.json.parseToJsonElement(file.readText()).jsonObject
             val uid=f.getValue("uid").jsonPrimitive.content;val wid=f.getValue("wid").jsonPrimitive.content
             val d=PlanFeasibility.parse(uid,f.getValue("descriptor").toString())
+            val command = PlanProtocol.write(wid, d.assignmentPlan, d.idempotencyKey).pending(uid)!!
+            assertEquals(PlanFeasibility.id(uid, d), CommandResolution.id(command))
+            assertEquals(PlanFeasibility.hash(uid, d), CommandResolution.hash(command))
+            fun typedStates(base: AccountPersistenceEnvelope): Set<JsonObject> =
+                listOf(command, command.copy(resolutionStarted = true)).flatMap { pending ->
+                    PlanBudget.states(base, pending).flatMap { state ->
+                        if (state.pendingInvitationCommands.isNotEmpty()) listOf(state)
+                        else listOf(state, state.copy(switchMarker = AccountSwitchMarker(
+                            departingUid = uid, accountEpoch = Long.MAX_VALUE, state = "SwitchingOut",
+                        )))
+                    }
+                }.map { PersistenceJson.format.encodeToJsonElement(it).jsonObject }.toSet()
             val version=AssignmentContract.json.decodeFromJsonElement<ProgramVersion>(f.getValue("version"))
             assertEquals(f.getValue("copy"),AssignmentContract.json.encodeToJsonElement(PlanFeasibility.copy(version,uid,wid,d.assignmentPlan.templateId)))
             assertEquals(f.getValue("binding").jsonObject.getValue("id").jsonPrimitive.content,PlanFeasibility.id(uid,d))
@@ -76,12 +88,16 @@ class PlanFixtureTest {
             }
             for((history,base) in histories) {
                 assertTrue(PlanFeasibility.admission(base,d));historiesCount++
+                assertTrue(PlanBudget.admission(base, command))
+                val modeled = PlanFeasibility.states(base, d)
+                assertEquals(modeled.toSet(), typedStates(base))
                 val oldBytes=PersistenceJson.format.encodeToString(AccountPersistenceEnvelope.serializer(),base)
                 assertEquals(base,PersistenceJson.format.decodeFromString(AccountPersistenceEnvelope.serializer(),oldBytes))
-                for((index,state) in PlanFeasibility.states(base,d).withIndex()) {
+                for((index,state) in modeled.withIndex()) {
                     val bytes=state.toString().encodeToByteArray();maximum=maxOf(maximum,bytes.size)
                     assertTrue(bytes.size<=36500 && DraftBudget.swiftEncryptedUpperBound(bytes.size)<=98304)
-                    if(state.getValue("pendingInvitationCommands").jsonArray.isNotEmpty())assertFails{PersistenceJson.format.decodeFromString(AccountPersistenceEnvelope.serializer(),state.toString())}
+                    val decoded = PersistenceJson.format.decodeFromString(AccountPersistenceEnvelope.serializer(), state.toString())
+                    assertEquals(state, PersistenceJson.format.encodeToJsonElement(decoded))
                     Files.write(output.resolve("$name-$history-$index.json"),bytes);states++
                 }
                 assertEquals(oldBytes,PersistenceJson.format.encodeToString(AccountPersistenceEnvelope.serializer(),base))
@@ -91,12 +107,15 @@ class PlanFixtureTest {
                 val max=PlanFeasibility.states(clean,d).maxOf{it.toString().encodeToByteArray().size}
                 val filled=clean.copy(preferredWorkspaceId=wid+"x".repeat(36500-max))
                 assertTrue(PlanFeasibility.admission(filled,d))
+                assertTrue(PlanBudget.admission(filled, command))
+                assertEquals(36500, typedStates(filled).maxOf { it.toString().encodeToByteArray().size })
                 assertEquals(36500,PlanFeasibility.states(filled,d).maxOf{it.toString().encodeToByteArray().size})
                 for((index,state) in PlanFeasibility.states(filled,d).withIndex()){Files.write(output.resolve("ceiling-$index.json"),state.toString().encodeToByteArray());states++}
                 maximum=36500
             }
             val over=clean.copy(preferredWorkspaceId="x".repeat(36500))
             assertFalse(PlanFeasibility.admission(over,d))
+            assertFalse(PlanBudget.admission(over, command))
             Files.write(output.resolve("$name-oversize-prior.json"),DraftBudget.plaintext(over).encodeToByteArray())
         }
         val summary="{\"states\":$states,\"histories\":$historiesCount,\"pending\":$pendingMaximum,\"maximumPlaintext\":$maximum,\"swiftBound\":${DraftBudget.swiftEncryptedUpperBound(maximum)}}"

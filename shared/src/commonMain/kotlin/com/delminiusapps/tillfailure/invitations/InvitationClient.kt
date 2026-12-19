@@ -38,6 +38,7 @@ data class PendingInvitationCommand(
     @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER) val draftSave: DraftSave? = null,
     @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER) val publish: ProgramPublish? = null,
     @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER) val assignment: AssignmentCreate? = null,
+    @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER) val assignmentPlan: PlanCreate? = null,
 ) { override fun toString() = "PendingInvitationCommand(redacted)" }
 
 @Serializable
@@ -58,6 +59,7 @@ data class InvitationRequest(
     @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER) val draftSave: DraftSave? = null,
     @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER) val publish: ProgramPublish? = null,
     @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER) val assignment: AssignmentCreate? = null,
+    @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER) val assignmentPlan: PlanCreate? = null,
 ) {
     // Preserve the existing Swift bridge constructor while extending the protected protocol.
     constructor(action: String, workspaceId: String?, invitationId: String?, email: String?, token: String?,
@@ -70,7 +72,7 @@ data class InvitationRequest(
     override fun toString(): String = "InvitationRequest(action=$action)"
     fun pending(uid: String): PendingInvitationCommand? = if (action == "resolve-command") resolution?.takeIf { it.uid == uid } else idempotencyKey?.let {
         PendingInvitationCommand(uid, action, it, workspaceId, invitationId, expectedVersion, email, onboarding, profileUpdate,
-            if (action == "accept" && it.startsWith("or1-") && token != null) commandDigest(token) else null, revocation=revocation,noteSave=noteSave,exerciseWrite=exerciseWrite,draftSave=draftSave,publish=publish,assignment=assignment)
+            if (action == "accept" && it.startsWith("or1-") && token != null) commandDigest(token) else null, revocation=revocation,noteSave=noteSave,exerciseWrite=exerciseWrite,draftSave=draftSave,publish=publish,assignment=assignment,assignmentPlan=assignmentPlan)
     }
 }
 
@@ -95,6 +97,7 @@ data class InvitationReply(
     @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER) val draftDecision: DraftDecision? = null,
     @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER) val publicationDecision: PublicationDecision? = null,
     @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER) val assignmentDecision: AssignmentDecision? = null,
+    @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER) val planDecision: PlanDecision? = null,
     val profile: BasicProfile? = null, val profileCommandKey: String? = null,
 ) {
     override fun toString(): String = "InvitationReply(status=$status)"
@@ -225,13 +228,13 @@ class InvitationLedger(private val store: AccountPersistencePrototype) {
     fun workspacePreference(uid: String): String? = lock.locked { record(uid).preferredWorkspaceId }
     fun saveWorkspacePreference(uid: String, workspaceId: String) = lock.locked {
         val record = record(uid)
-        if (record.switchMarker == null && record.pendingInvitationCommands.none { it.action in setOf("save-program-draft","publish-program-template","assign-program-version") }) store.write(record.copy(preferredWorkspaceId = workspaceId))
+        if (record.switchMarker == null && record.pendingInvitationCommands.none { it.action in setOf("save-program-draft","publish-program-template","assign-program-version","assign-program-plan") }) store.write(record.copy(preferredWorkspaceId = workspaceId))
     }
     fun lastSettled(uid: String): CommandTerminalProof? = lock.locked { record(uid).lastSettledCommand }
     fun pending(uid: String): PendingInvitationCommand? = lock.locked { record(uid).pendingInvitationCommands.singleOrNull() }
     fun assignmentAdmission(uid:String,request:InvitationRequest):Boolean = lock.locked { runCatching {
         val r=record(uid);val p=request.pending(uid)?:return@runCatching false
-        AssignmentProtocol.validRequest(request,uid) && recoveryState(uid)==ProtectedRecoveryState.Clean && AssignmentBudget.admission(r,p)
+        recoveryState(uid)==ProtectedRecoveryState.Clean && if(request.action=="assign-program-plan") PlanProtocol.validRequest(request,uid) && PlanBudget.admission(r,p) else AssignmentProtocol.validRequest(request,uid) && AssignmentBudget.admission(r,p)
     }.getOrDefault(false) }
     fun publicationAdmission(uid:String,request:InvitationRequest):Boolean = lock.locked { runCatching {
         val r=record(uid);val p=request.pending(uid)?:return@runCatching false
@@ -247,6 +250,7 @@ class InvitationLedger(private val store: AccountPersistencePrototype) {
     }.getOrDefault(false) }
     fun prepare(uid: String, request: InvitationRequest): Boolean = lock.locked { runCatching {
         val record = record(uid)
+        if (request.action == "assign-program-plan" && !PlanProtocol.validRequest(request,uid)) return@runCatching false
         if (request.action == "assign-program-version" && !AssignmentProtocol.validRequest(request,uid)) return@runCatching false
         if (request.action == "publish-program-template" && !PublicationProtocol.validRequest(request)) return@runCatching false
         if (request.action == "save-program-draft" && !DraftProtocol.validRequest(request)) return@runCatching false
@@ -254,6 +258,7 @@ class InvitationLedger(private val store: AccountPersistencePrototype) {
         if(CustomExerciseProtocol.action(request.action) && !CustomExerciseProtocol.writeRequestShape(request)) return@runCatching false
         val command = request.pending(uid) ?: return@runCatching request.action in setOf("list", "preview", "profile-get", "prepare-client-revocation", "note-get") && record.pendingInvitationCommands.isEmpty()
         if (!validPendingCommand(uid, command)) return@runCatching false
+        if(command.action=="assign-program-plan" && !PlanBudget.admission(record.copy(pendingInvitationCommands=emptyList(),pendingTerminalProof=null),command)) return@runCatching false
         if(command.action=="assign-program-version" && !AssignmentBudget.admission(record.copy(pendingInvitationCommands=emptyList(),pendingTerminalProof=null),command)) return@runCatching false
         if(command.action=="publish-program-template" && !PublicationBudget.admission(record.copy(pendingInvitationCommands=emptyList(),pendingTerminalProof=null),command)) return@runCatching false
         if(command.action=="save-program-draft" && !DraftBudget.admission(record.copy(pendingInvitationCommands=emptyList(),pendingTerminalProof=null),command)) return@runCatching false
@@ -297,6 +302,7 @@ internal fun validPendingCommand(uid: String, p: PendingInvitationCommand): Bool
     fun invitation() = p.invitationId != null && Regex("^[a-f0-9]{64}$").matches(p.invitationId)
     if (p.action == "accept" && p.idempotencyKey.startsWith("or1-") && p.acceptanceTokenDigest == null) return false
     if (p.acceptanceTokenDigest != null && (p.action != "accept" || !Regex("^[a-f0-9]{64}$").matches(p.acceptanceTokenDigest))) return false
+    if (p.action != "assign-program-plan" && p.assignmentPlan != null) return false
     if (p.action != "assign-program-version" && p.assignment != null) return false
     if (p.action != "publish-program-template" && p.publish != null) return false
     if (p.action != "save-program-draft" && p.draftSave != null) return false
@@ -305,6 +311,7 @@ internal fun validPendingCommand(uid: String, p: PendingInvitationCommand): Bool
     if (p.action != "revoke-client" && p.revocation != null) return false
     if (p.uid != uid || !segment(p.idempotencyKey) || p.action != "update-profile" && p.profileUpdate != null) return false
     return when (p.action) {
+        "assign-program-plan" -> p.copy(workspaceId=null,assignmentPlan=null,resolutionStarted=false)==PendingInvitationCommand(uid=uid,action=p.action,idempotencyKey=p.idempotencyKey) && PlanBudget.pendingFits(p)
         "assign-program-version" -> p.copy(workspaceId=null,assignment=null,resolutionStarted=false)==PendingInvitationCommand(uid=uid,action=p.action,idempotencyKey=p.idempotencyKey) &&
             p.assignment?.let { AssignmentDescriptor(p.action,p.workspaceId?:"",p.idempotencyKey,it).let { d->AssignmentContract.transportFits(uid,d) } }==true && AssignmentBudget.pendingFits(p)
         "publish-program-template" -> segment(p.workspaceId) && p.invitationId==null && p.email==null && p.expectedVersion==null && p.onboarding==null && p.profileUpdate==null && p.revocation==null && p.noteSave==null && p.exerciseWrite==null && p.draftSave==null && p.publish?.valid()==true && PublicationBudget.pendingFits(p)
@@ -328,7 +335,7 @@ internal fun validPendingCommand(uid: String, p: PendingInvitationCommand): Bool
 
 object InvitationJson {
     val format = Json { explicitNulls = false }
-    fun request(value: InvitationRequest): String = if (value.action == "resolve-command") CommandResolution.request(value.resolution ?: error("binding-required")) else if(value.action == "assign-program-version" || value.action == "publish-program-template" || value.action == "save-program-draft" || CustomExerciseProtocol.action(value.action)) CommandResolution.descriptor(value.pending("wire") ?: error("binding-required")).toString() else format.encodeToString(InvitationRequest.serializer(), value)
+    fun request(value: InvitationRequest): String = if (value.action == "resolve-command") CommandResolution.request(value.resolution ?: error("binding-required")) else if(value.action == "assign-program-plan" || value.action == "assign-program-version" || value.action == "publish-program-template" || value.action == "save-program-draft" || CustomExerciseProtocol.action(value.action)) CommandResolution.descriptor(value.pending("wire") ?: error("binding-required")).toString() else format.encodeToString(InvitationRequest.serializer(), value)
     fun callable(request: InvitationRequest, httpStatus: Int, body: String): InvitationOutcome = runCatching {
         val envelope = format.parseToJsonElement(body) as? JsonObject ?: error("envelope")
         if (httpStatus == 200 && envelope.keys == setOf("result")) {
@@ -350,6 +357,7 @@ object InvitationJson {
     else if (ambiguous) InvitationOutcome(error = "unavailable", ambiguous = true)
     else runCatching {
         val reply = if (request.action == "resolve-command") InvitationReply(terminalOutcome=CommandResolution.parse(request.resolution ?: error("binding-required"),json) ?: error("outcome-invalid"))
+            else if (request.action=="assign-program-plan") PlanProtocol.parse(request,json)
             else if (request.action=="assign-program-version") AssignmentProtocol.parse(request,json)
             else if (request.action=="publish-program-template") PublicationProtocol.parse(request,json)
             else if (request.action=="save-program-draft") DraftProtocol.parse(request,json)
@@ -362,6 +370,8 @@ object InvitationJson {
     }
         .getOrDefault(InvitationOutcome(error = "unavailable", ambiguous = true))
     fun validReply(request: InvitationRequest, reply: InvitationReply): Boolean {
+        if (request.action == "assign-program-plan") return PlanProtocol.validRequest(request) && reply.planDecision?.let { PlanProtocol.validDecision(request,it) }==true && reply.copy(planDecision=null)==InvitationReply()
+        if (request.assignmentPlan!=null || reply.planDecision!=null) return false
         if (request.action == "assign-program-version") return AssignmentProtocol.validRequest(request) && request.assignment?.let { a ->
             reply.assignmentDecision?.let { it.replayed!=null && AssignmentContract.validDecision(AssignmentDescriptor(request.action,request.workspaceId!!,request.idempotencyKey!!,a),it.copy(replayed=null)) }
         }==true && reply.copy(assignmentDecision=null)==InvitationReply()

@@ -20,6 +20,11 @@ enum ProgramAssignmentsHarness {
     }
     static func runIfRequested() {
         let e=ProcessInfo.processInfo.environment
+        if let phase = e["TF_M7P2B_PHASE"], let mode = e["TF_M7P2B_MODE"],
+           let prefix = e["TF_M7P2B_PREFIX"], let password = e["TF_M7P2B_PASSWORD"] {
+            Task { @MainActor in await fullPlanRecovery(phase, mode, prefix, password) }
+            return
+        }
         guard let phase=e["TF_M7P1B_NATIVE"],let prefix=e["TF_M7P1B_PREFIX"],let password=e["TF_M7P1B_PASSWORD"] else{return}
         Task { @MainActor in await run(phase,prefix,password) }
     }
@@ -54,6 +59,120 @@ enum ProgramAssignmentsHarness {
         _ = p.complete(uid:uid,items:items)
         return AssignmentProtocol.shared.write(workspace:wid,assignment:conflict ? Self.conflict(p.assignment) : p.assignment,key:client.invitations.doNewCommandKey())
     }
+    @MainActor private static func fullPlanRecovery(_ phase: String, _ mode: String, _ prefix: String, _ password: String) async {
+        guard prefix.range(of: "^m7p2br[a-f0-9]{8}$", options: .regularExpression) != nil,
+              ["applied", "fenced", "conflict", "proof"].contains(mode),
+              ["stage", "proof", "resume"].contains(phase) else { exit(1) }
+        let uid = "\(prefix)_ios_\(mode)", other = uid + "_client", workspace = uid + "_ws"
+        let partition = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent(uid)
+        let store = RecoveryPersistenceBridge(rootURL: partition)
+        let ledger = InvitationLedger(store: IosAtomicFilePersistence(bridge: store))
+        bridge = FirebaseNativeBridge(productMemoryCache: true, identityDefaults: UserDefaults(suiteName: uid)!)
+        client = IosProductIdentityClient(bridge: bridge, recoveryBridge: store)
+        if bridge.debugCurrentUid == nil { check(await signIn(client, uid, password) == nil, "plan-auth") }
+        check(bridge.debugCurrentUid == uid, "plan-original-uid")
+        root = NativeClientsModels(client: client)
+        await until { [.trainerhome, .lockedrecovery].contains(root.identity.currentState().status) }
+        if phase == "stage" {
+            let template = "00000000-0000-4000-8000-000000000099"
+            let now = Int64(Date().timeIntervalSince1970 * 1000)
+            let times = (1...3).map { KotlinLong(longLong: now + Int64($0) * 3_600_000) }
+            let prepare = AssignmentReadRequest(action: "assignment-plan-prepare", workspaceId: workspace, clientUid: other,
+                templateId: template, versionId: "v0000000001", scheduledInstantMillis: nil, assignment: nil,
+                itemId: nil, assignmentId: nil, relativePath: nil, after: nil, afterId: nil,
+                assignmentPlan: nil, scheduledInstantsMillis: times, workoutId: nil, kind: nil, packetIndex: nil, metadataHash: nil)
+            let result = await read(uid, prepare)
+            check(result.error == nil && result.planPreparation != nil, "plan-prepared")
+            let prepared = result.planPreparation!
+            var items: [PublicationItem] = []
+            for workout in prepared.preview.workouts {
+                for itemId in workout.itemIds {
+                    let item = AssignmentReadRequest(action: "assignment-plan-preview-item", workspaceId: workspace, clientUid: other,
+                        templateId: nil, versionId: nil, scheduledInstantMillis: nil, assignment: nil, itemId: itemId,
+                        assignmentId: nil, relativePath: nil, after: nil, afterId: nil, assignmentPlan: prepared.assignmentPlan,
+                        scheduledInstantsMillis: nil, workoutId: workout.id, kind: nil, packetIndex: nil, metadataHash: nil)
+                    let response = await read(uid, item)
+                    check(response.error == nil && response.item != nil, "plan-preview-item")
+                    items.append(response.item!)
+                }
+            }
+            check(prepared.complete(uid: uid, items: items).workouts.reduce(0) { $0 + $1.items.count } == 12, "plan-complete-copy")
+            let a = prepared.assignmentPlan
+            let commandPlan = mode == "conflict" ? PlanCreate(assignmentId: a.assignmentId, clientUid: a.clientUid,
+                templateId: a.templateId, versionId: a.versionId, versionNumber: a.versionNumber, sourceContentHash: a.sourceContentHash,
+                copyPolicyVersion: a.copyPolicyVersion, snapshotHash: String(repeating: "a", count: 64), authority: a.authority,
+                preparedAtMillis: a.preparedAtMillis, accessExpiresAtMillis: a.accessExpiresAtMillis,
+                schedulePolicyVersion: a.schedulePolicyVersion, expectedHorizonRevision: a.expectedHorizonRevision,
+                horizonRevision: a.horizonRevision, planHash: a.planHash, occurrences: a.occurrences) : a
+            let command = PlanProtocol.shared.write(workspace: workspace, plan: commandPlan, key: client.invitations.doNewCommandKey())
+            check(client.freeze(uid: uid), "plan-freeze")
+            check(await read(uid, request("assignment-list", workspace, other)).error != nil, "plan-frozen-read")
+            check(!client.invitations.assignmentAdmission(uid: uid, request: command), "plan-frozen-admission")
+            client.unfreeze(uid: uid)
+            check(!client.assignments.planIssuanceEnabled, "plan-issuance-disabled")
+            check(client.invitations.assignmentAdmission(uid: uid, request: command), "plan-can-fit")
+            check(ledger.prepare(uid: uid, request: command), "plan-stage-in-ledger")
+            let pending = ledger.pending(uid: uid)!
+            check(!client.hasProvenEmptyCriticalWork(uid: uid), "plan-blocks-drain")
+            print("M7P2B_BINDING " + CommandResolution.shared.request(p: pending))
+            print("M7P2B_IOS_STAGED"); fflush(stdout)
+            while true { try? await Task.sleep(nanoseconds: 100_000_000) }
+        }
+        if phase == "proof" {
+            bridge.debugBeforeCommandRetirement = {
+                print("M7P2B_IOS_PROOF_DURABLE"); fflush(stdout)
+                while true { Thread.sleep(forTimeInterval: 0.1) }
+            }
+        }
+        let expected = mode == "fenced" ? "not-applied-fenced" : mode == "conflict" ? "not-applied-conflict" : "applied"
+        if !(phase == "resume" && mode == "proof") {
+            let pending = client.invitations.pending(uid: uid)!
+            check(pending.action == "assign-program-plan" && pending.assignmentPlan?.occurrences.count == 3, "plan-restored")
+            check(await signIn(client, other, password) != nil, "plan-prevents-b")
+            let outcome = await execute(uid, CommandResolution.shared.resolveRequest(p: pending))
+            check(outcome.error == nil && outcome.reply?.terminalOutcome?.outcome == expected, "plan-own-outcome")
+        }
+        let settled = client.invitations.lastSettled(uid: uid)
+        check(client.invitations.pending(uid: uid) == nil && settled?.command == nil && settled?.marker?.outcome == expected, "plan-content-free")
+        let rows = await read(uid, request("assignment-list", workspace, other))
+        check(rows.error == nil && rows.headers.count == (expected == "applied" ? 1 : 0), "plan-trainer-discovery")
+        if let header = rows.headers.first {
+            let model = AssignmentViewModel(repository: client.assignments, drafts: nil)
+            model.attach(scope: AssignmentScope(uid: uid, workspaceId: workspace, clientUid: other, role: "trainer", epoch: 1))
+            await until { !modelState(model).busy }
+            model.onEvent(event: AssignmentEventOpen(id: header.assignmentId))
+            await until { !modelState(model).busy }
+            check(modelState(model).content?.workouts.count == 3 && modelState(model).occurrences.count == 3, "plan-trainer-complete")
+            model.clear()
+        }
+        do {
+            let path = partition.appendingPathComponent("settled-ciphertext.json")
+            let bytes = try store.debugRawData(uid: uid)
+            try bytes.write(to: path, options: .atomic)
+            check(try Data(contentsOf: path) == bytes, "plan-checkpoint")
+        } catch { check(false, "plan-checkpoint") }
+        root.identity.onEvent(event: IdentityEventSignOut.shared)
+        await until { root.identity.currentState().status == .signedout }
+        let next = root.identity.activeClient()
+        root.clear()
+        check(await signIn(next, other, password) == nil, "plan-b-admission")
+        root = NativeClientsModels(client: next)
+        await until { root.identity.currentState().status == .clienthome }
+        check(next.invitations?.pending(uid: other) == nil && next.invitations?.lastSettled(uid: other) == nil, "plan-b-isolation")
+        let own = AssignmentViewModel(repository: next.assignments!, drafts: nil)
+        own.attach(scope: AssignmentScope(uid: other, workspaceId: workspace, clientUid: other, role: "client", epoch: 1))
+        await until { !modelState(own).busy }
+        check(modelState(own).headers.count == (expected == "applied" ? 1 : 0), "plan-client-discovery")
+        if let header = modelState(own).headers.first {
+            own.onEvent(event: AssignmentEventOpen(id: header.assignmentId))
+            await until { !modelState(own).busy }
+            check(modelState(own).content?.workouts.reduce(0) { $0 + $1.items.count } == 12, "plan-client-complete")
+        }
+        own.clear()
+        print("M7P2B_IOS_RESUMED"); fflush(stdout)
+        while true { try? await Task.sleep(nanoseconds: 100_000_000) }
+    }
+
     @MainActor private static func run(_ phase:String,_ prefix:String,_ password:String) async {
         guard prefix.range(of:"^m7p1br[a-f0-9]{8}$",options:.regularExpression) != nil else{exit(1)}
         if phase=="trainer-expiry" {

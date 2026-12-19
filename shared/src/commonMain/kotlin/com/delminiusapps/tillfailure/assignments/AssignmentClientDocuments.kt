@@ -9,7 +9,12 @@ import kotlinx.serialization.json.*
 
 @Serializable data class AssignmentHeader(val schemaVersion:Int,val workspaceId:String,val clientId:String,val assignmentId:String,val snapshotId:String,
     val sourceTemplateId:String,val sourceVersionId:String,val sourceVersionNumber:Int,val sourceContentHash:String,val trainerId:String,val snapshotHash:String,
-    val revision:Int,val lifecycleState:String,val accessStatus:String,val scheduledInstantMillis:Long,val accessExpiresAtMillis:Long,val timeZoneId:String)
+    val revision:Int,val lifecycleState:String,val accessStatus:String,val scheduledInstantMillis:Long,val accessExpiresAtMillis:Long,val timeZoneId:String,
+    @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER) val schedulePolicyVersion:Int?=null,
+    @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER) val preparedAtMillis:Long?=null,
+    @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER) val horizonRevision:Int?=null,
+    @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER) val planHash:String?=null,
+    @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER) val plannedWorkoutIds:List<String>?=null)
 @Serializable data class AssignmentSnapshot(val schemaVersion:Int,val workspaceId:String,val clientId:String,val assignmentId:String,val snapshotId:String,
     val sourceTemplateId:String,val sourceVersionId:String,val sourceVersionNumber:Int,val sourceContentHash:String,val contentHash:String,val copyPolicyVersion:Int,
     val title:String,val description:String,val workoutIds:List<String>)
@@ -23,7 +28,10 @@ import kotlinx.serialization.json.*
 @Serializable data class AssignmentPlanDocument(val schemaVersion:Int,val workspaceId:String,val clientId:String,val assignmentId:String,val snapshotId:String,
     val plannedWorkoutId:String,val workoutId:String,val scheduledInstantMillis:Long,val timeZoneId:String,val status:String,val revision:Int)
 @Serializable data class AssignmentInventory(val schemaVersion:Int,val workspaceId:String,val clientId:String,val assignmentId:String,val snapshotId:String,
-    val assignmentRevision:Int,val snapshotHash:String,val requiredPaths:List<String>)
+    val assignmentRevision:Int,val snapshotHash:String,val requiredPaths:List<String>,
+    @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER) val schedulePolicyVersion:Int?=null,
+    @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER) val horizonRevision:Int?=null,
+    @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER) val planHash:String?=null)
 
 /** No source fetch or source DTO is an input to this client validation boundary. */
 object AssignmentClientDocuments {
@@ -40,7 +48,7 @@ object AssignmentClientDocuments {
         fun tuple(o:JsonObject)=o["schemaVersion"]==JsonPrimitive(1) && o["workspaceId"]==JsonPrimitive(wid) && o["clientId"]==JsonPrimitive(client) &&
             o["assignmentId"]==JsonPrimitive(aid) && o["snapshotId"]==JsonPrimitive("content")
         val h=decode(AssignmentHeader.serializer(),value(base))
-        require(tuple(value(base)) && isPathSafeAuthUid(h.trainerId) && h.revision==1 && h.lifecycleState=="ready" && h.accessStatus=="active" && h.timeZoneId=="UTC" &&
+        require(h.schedulePolicyVersion==null && h.preparedAtMillis==null && h.horizonRevision==null && h.planHash==null && h.plannedWorkoutIds==null && tuple(value(base)) && isPathSafeAuthUid(h.trainerId) && h.revision==1 && h.lifecycleState=="ready" && h.accessStatus=="active" && h.timeZoneId=="UTC" &&
             AssignmentContract.millis(h.scheduledInstantMillis) && AssignmentContract.millis(h.accessExpiresAtMillis) && h.accessExpiresAtMillis-h.scheduledInstantMillis==AssignmentContract.DAY_MS &&
             h.sourceVersionNumber in 1..2147483645 && h.sourceVersionId==PublicationProtocol.versionId(h.sourceVersionNumber))
         val snapshotPath="$base/snapshots/content";val snapshot=decode(AssignmentSnapshot.serializer(),value(snapshotPath))
